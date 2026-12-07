@@ -8,6 +8,33 @@ The API may change until v1.0.0.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-07
+
+A VM can be found and stopped by name from a process that did not start
+it: a command-line tool, or a supervisor after a restart. Existing callers
+are unaffected.
+
+### Added
+
+- `FindByName(name)` returns the `Process` (pid, VM name, start time)
+  running the VM called name. The process table is read from the kernel
+  through sysctl (`kern.proc.proc`, `kern.proc.args`); nothing is run. A
+  process counts when its command is bhyve and either its title is the one
+  bhyve sets once running (`bhyve: <name>`, which ps shows as
+  `bhyve: <name> (bhyve)`) or the last element of its arguments is exactly
+  the name, so `lab1` never matches the bhyve of `lab10`. No match wraps
+  `ErrNotRunning`; more than one is an error rather than a guess.
+- `StopByName(ctx, name)` sends that process SIGTERM, as `Stop` does, and
+  waits for it to exit; when ctx is done it sends SIGKILL, to the process
+  group when bhyve leads one, as `Start` arranges. Before each signal the
+  pid is looked up again and must have the same start time and still run
+  the VM, so a pid reused after bhyve exited is never signalled. A VM that
+  is not running is not an error. Like `Stop`, it leaves the VM in the
+  kernel for `DestroyByName`. Covered by unit tests against a stand-in
+  process table (including a pid reused between finding and signalling)
+  and by `TestFindAndStopByName` and `TestStopByNameFromAnotherProcess`,
+  the second stopping a bhyve whose starter has exited.
+
 ## [1.1.1] - 2026-11-22
 
 SATA disks and CD-ROMs start on FreeBSD 15. The public API is unchanged.
