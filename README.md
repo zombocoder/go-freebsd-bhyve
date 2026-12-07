@@ -127,6 +127,19 @@ caller exits, bhyve's next warning gets SIGPIPE and can take the guest with it.
 vm, err := bhyve.New(cfg, bhyve.WithStderrFile("/var/log/bhyve/"+cfg.Name+".err"))
 ```
 
+A process that did not start a VM can still reach it by name. `FindByName`
+returns the bhyve process running a VM, read from the kernel's process table,
+and `StopByName` stops it the way `Stop` does, SIGTERM and then SIGKILL when the
+context runs out, checking before each signal that the pid still belongs to
+that same process. `DestroyByName` then removes the VM:
+
+```go
+if err := bhyve.StopByName(ctx, "web01"); err != nil {
+	return err
+}
+err := bhyve.DestroyByName("web01")
+```
+
 ## Configuration
 
 A typed `Config` renders to a `bhyve_config(5)` file, which bhyve reads with
@@ -213,7 +226,8 @@ both, so the same configuration file works on either.
 
 Implemented: the configuration model and renderer, validation through bhyve, PCI
 slot assignment, the process lifecycle with its state machine, exit
-interpretation, and cleanup.
+interpretation, cleanup, and finding and stopping a VM by name from another
+process.
 
 Not implemented yet, in rough order of usefulness:
 
