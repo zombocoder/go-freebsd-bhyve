@@ -178,6 +178,11 @@ contributors. The public API is unchanged.
   renderer against bhyve's own parser. Level 2 under `tests/` driving real
   bhyve processes, skipping with a reason when the host cannot run one.
 
+### Changed
+
+- Depend on the published `github.com/zombocoder/go-freebsd-vmm v1.0.0` instead
+  of a local `replace` directive. The module is now `go get`-able.
+
 ### Notes on the bhyve side
 
 Each of these was established by reading `usr.sbin/bhyve` and then checking
@@ -215,8 +220,3 @@ against the installed bhyve, and each one shaped the API:
 [1.0.3]: https://github.com/zombocoder/go-freebsd-bhyve/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/zombocoder/go-freebsd-bhyve/compare/v1.0.0...v1.0.2
 [1.0.0]: https://github.com/zombocoder/go-freebsd-bhyve/releases/tag/v1.0.0
-
-### Changed
-
-- Depend on the published `github.com/zombocoder/go-freebsd-vmm v1.0.0` instead
-  of a local `replace` directive. The module is now `go get`-able.
