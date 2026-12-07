@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"syscall"
 	"time"
 )
@@ -58,17 +59,38 @@ const killWait = 10 * time.Second
 // arguments end in the name. A zombie does not count: it runs nothing.
 // A bhyve run from another path, through a Tool, is not found.
 //
-// The caller has to be able to see root's processes. Under
-// security.bsd.see_other_uids=0 an unprivileged caller sees none, and
-// FindByName reports every VM as not running; StopByName, which could
-// not signal root's process anyway, should be run as root.
+// The caller must be root; otherwise the error wraps os.ErrPermission.
+// An unprivileged caller could not signal bhyve, and under
+// security.bsd.see_other_uids=0 could not even see it, so "not running"
+// would be a guess. Only 64-bit FreeBSD is supported; elsewhere the
+// error wraps ErrUnsupported.
+//
+// A matching process whose executable cannot be read is an error for
+// that VM, never a miss: the kernel cannot name the executable of a
+// bhyve whose binary was removed while it ran, as an upgrade of the base
+// system does, and such a process may well be the VM's. Lookups of other
+// VMs are not affected.
 //
 // name must be a valid VM name, as for Config; otherwise the error wraps
 // ErrInvalidConfig. When no process runs the VM, the error wraps
 // ErrNotRunning. When more than one does, FindByName returns an error
 // rather than pick one.
 func FindByName(name string) (Process, error) {
+	if err := requireRoot("find", name); err != nil {
+		return Process{}, err
+	}
 	return findByName(kernelProcs{}, name)
+}
+
+// requireRoot refuses a caller that is not root. Only root's processes
+// can be the VM's, so an unprivileged caller could neither signal one nor,
+// where see_other_uids is off, even see one: not found would be a guess.
+func requireRoot(op, name string) error {
+	if euid := os.Geteuid(); euid != 0 {
+		return newError(op, name, fmt.Errorf("needs root to see and signal bhyve, running as uid %d: %w",
+			euid, os.ErrPermission))
+	}
+	return nil
 }
 
 // StopByName stops the bhyve process running the VM called name, without
@@ -87,11 +109,19 @@ func FindByName(name string) (Process, error) {
 // and the signal is the kernel's own: there is no way to hold on to
 // another process's identity across a kill(2).
 //
+// A ctx that is already done kills at once, with no grace for the guest.
+//
 // StopByName returns nil once the process has gone, whether SIGTERM or
-// SIGKILL ended it. Like Stop, it does not remove the VM from the
+// SIGKILL ended it, and no bhyve is running the VM any more. If one is,
+// because the VM was started again or the process no longer looked like
+// itself (a reused pid, a clock step moving its start time), it is not
+// signalled and StopByName returns an error. Like Stop, it does not remove the VM from the
 // kernel, because bhyve leaves it behind on exit; DestroyByName does
 // that.
 func StopByName(ctx context.Context, name string) error {
+	if err := requireRoot("stop", name); err != nil {
+		return err
+	}
 	return stopByName(ctx, kernelProcs{}, name, stopPoll, killWait)
 }
 
@@ -144,16 +174,6 @@ func runsVM(t procTable, e procEntry, name string) (bool, error) {
 	if e.zombie || e.comm != bhyveComm || e.uid != 0 || e.ruid != 0 {
 		return false, nil
 	}
-	path, err := t.path(e.pid)
-	if errors.Is(err, errNoProcess) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("reading the executable of pid %d: %w", e.pid, err)
-	}
-	if path != DefaultBhyvePath {
-		return false, nil
-	}
 	args, err := t.args(e.pid)
 	if errors.Is(err, errNoProcess) {
 		return false, nil
@@ -161,7 +181,23 @@ func runsVM(t procTable, e procEntry, name string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("reading the arguments of pid %d: %w", e.pid, err)
 	}
-	return argsRunVM(args, name), nil
+	if !argsRunVM(args, name) {
+		return false, nil
+	}
+	// Only now the executable: a root bhyve whose path cannot be read
+	// is a problem for its own VM's lookup, not for everyone else's.
+	path, err := t.path(e.pid)
+	if errors.Is(err, errNoProcess) {
+		return false, nil
+	}
+	if err != nil {
+		// ENOENT is what the kernel says once the executable has
+		// been unlinked, as an upgrade of the base system does to
+		// a running bhyve. Unproven is not ours, nor safe to skip.
+		return false, fmt.Errorf("pid %d looks like this VM's bhyve but its executable cannot be read "+
+			"(replaced while it runs?): %w", e.pid, err)
+	}
+	return path == DefaultBhyvePath, nil
 }
 
 func findByName(t procTable, name string) (Process, error) {
@@ -251,6 +287,30 @@ func stopByName(ctx context.Context, t procTable, name string, poll, killWait ti
 	if err != nil {
 		return err
 	}
+	if err := stopProcess(ctx, t, p, poll, killWait); err != nil {
+		return err
+	}
+
+	// The process that was found is gone, or no longer looks like
+	// itself: its pid went to another process, or its start time moved
+	// with a step of the clock. Either way the VM has to be checked
+	// again, by name, before success is reported: a bhyve still running
+	// it is what a caller about to destroy the VM must not miss.
+	again, err := findByName(t, name)
+	if errors.Is(err, ErrNotRunning) {
+		return nil
+	}
+	if err != nil {
+		return newError(op, name, fmt.Errorf("checking that it stopped: %w", err))
+	}
+	return newError(op, name, fmt.Errorf("bhyve is still running this VM (pid %d) after pid %d went", again.Pid, p.Pid))
+}
+
+// stopProcess sends p SIGTERM, then SIGKILL once ctx is done, and
+// returns when p is no longer current.
+func stopProcess(ctx context.Context, t procTable, p Process, poll, killWait time.Duration) error {
+	const op = "stop"
+	name := p.Name
 
 	if _, err := signalIfCurrent(t, p, syscall.SIGTERM, false); err != nil {
 		return newError(op, name, fmt.Errorf("SIGTERM to pid %d: %w", p.Pid, err))

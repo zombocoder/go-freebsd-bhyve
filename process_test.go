@@ -351,16 +351,35 @@ func (a pathErrTable) path(pid int) (string, error) {
 	return a.fakeTable.path(pid)
 }
 
+// The kernel answers ENOENT for the executable of a process whose binary
+// was unlinked (checked on FreeBSD 15.1), as an upgrade of the base
+// system does to a running bhyve. That must not break lookups of other
+// VMs, and for the VM it may be running it is an error, not a miss.
 func TestFindByNameExecutableUnreadable(t *testing.T) {
-	f := newFake(bhyveProc(100, startArgs("lab2")...), bhyveProc(101, startArgs("lab1")...))
+	f := newFake(bhyveProc(100, "bhyve: lab2"), bhyveProc(101, startArgs("lab1")...))
 
-	p, err := findByName(pathErrTable{f, 100, errNoProcess}, "lab1")
-	if err != nil || p.Pid != 101 {
-		t.Fatalf("findByName with pid 100 gone = %+v, %v; want pid 101", p, err)
+	p, err := findByName(pathErrTable{f, 100, errNoProcess}, "lab2")
+	if !errors.Is(err, ErrNotRunning) {
+		t.Errorf("findByName(lab2) with pid 100 gone = %+v, %v; want ErrNotRunning", p, err)
 	}
-	_, err = findByName(pathErrTable{f, 100, syscall.ENOENT}, "lab1")
-	if err == nil || errors.Is(err, ErrNotRunning) {
-		t.Fatalf("findByName with an unreadable executable = %v, want an error", err)
+
+	unlinked := pathErrTable{f, 100, syscall.ENOENT}
+	p, err = findByName(unlinked, "lab1")
+	if err != nil || p.Pid != 101 {
+		t.Errorf("findByName(lab1) beside lab2's unreadable bhyve = %+v, %v; want pid 101", p, err)
+	}
+	if _, err := findByName(unlinked, "lab3"); !errors.Is(err, ErrNotRunning) {
+		t.Errorf("findByName(lab3) beside lab2's unreadable bhyve = %v, want ErrNotRunning", err)
+	}
+	_, err = findByName(unlinked, "lab2")
+	if err == nil || errors.Is(err, ErrNotRunning) || !errors.Is(err, syscall.ENOENT) {
+		t.Errorf("findByName(lab2) with its executable unreadable = %v, want an ENOENT error", err)
+	}
+	if err := stopByName(context.Background(), unlinked, "lab2", testPoll, testKillWait); err == nil {
+		t.Error("stopByName(lab2) with its executable unreadable = nil, want an error")
+	}
+	if s := f.sent(); len(s) != 0 {
+		t.Errorf("signals sent = %v, want none", s)
 	}
 }
 
@@ -480,9 +499,14 @@ func TestStopByNameDoesNotSignalAReusedPid(t *testing.T) {
 	for _, reused := range []struct {
 		name string
 		proc fakeProc
+		// running: a bhyve of the VM is still running afterwards, so
+		// StopByName must not report success.
+		running bool
 	}{
-		{"by another bhyve of the same VM", bhyveProc(101, startArgs("lab1")...)},
-		{"by an unrelated process", fakeProc{procEntry: procEntry{pid: 101, pgid: 101, comm: "sh"}, args: []string{"sh"}}},
+		// Also what a clock step looks like: the same bhyve, its
+		// start time moved.
+		{"by another bhyve of the same VM", bhyveProc(101, startArgs("lab1")...), true},
+		{"by an unrelated process", fakeProc{procEntry: procEntry{pid: 101, pgid: 101, comm: "sh"}, args: []string{"sh"}}, false},
 	} {
 		t.Run(reused.name, func(t *testing.T) {
 			f := newFake(bhyveProc(101, startArgs("lab1")...))
@@ -499,8 +523,13 @@ func TestStopByNameDoesNotSignalAReusedPid(t *testing.T) {
 			// waiting for ever.
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
-			if err := stopByName(ctx, f, "lab1", testPoll, testKillWait); err != nil {
-				t.Fatalf("stopByName: %v", err)
+			err := stopByName(ctx, f, "lab1", testPoll, testKillWait)
+			if reused.running {
+				if err == nil || !strings.Contains(err.Error(), "still running this VM (pid 101)") {
+					t.Errorf("stopByName = %v, want an error: a bhyve still runs the VM", err)
+				}
+			} else if err != nil {
+				t.Errorf("stopByName: %v", err)
 			}
 			if s := f.sent(); len(s) != 0 {
 				t.Errorf("signals sent = %v, want none to a reused pid", s)
@@ -525,8 +554,34 @@ func TestStopByNameDoesNotKillAPidReusedWhileWaiting(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := stopByName(ctx, f, "lab1", testPoll, testKillWait); err != nil {
-		t.Fatalf("stopByName: %v", err)
+	// The new process is a bhyve of the VM: not signalled, and not
+	// success either.
+	if err := stopByName(ctx, f, "lab1", testPoll, testKillWait); err == nil {
+		t.Fatal("stopByName = nil while a bhyve still runs the VM")
+	}
+	if got, want := f.sent(), []sent{{101, syscall.SIGTERM}}; !slices.Equal(got, want) {
+		t.Errorf("signals sent = %v, want %v", got, want)
+	}
+}
+
+// bhyve exits on SIGTERM and the VM is started again at once under a new
+// pid, by a supervisor say. The new bhyve is not signalled, and
+// StopByName says the VM is still running instead of reporting success.
+func TestStopByNameReportsAVMRestartedUnderAnotherPid(t *testing.T) {
+	f := newFake(bhyveProc(101, startArgs("lab1")...))
+	f.onKill = func(f *fakeTable, s sent) {
+		if s.pid == 101 && s.sig == syscall.SIGTERM {
+			f.remove(101)
+			f.put(bhyveProc(202, "bhyve: lab1"))
+		}
+	}
+
+	err := stopByName(context.Background(), f, "lab1", testPoll, testKillWait)
+	if err == nil || !strings.Contains(err.Error(), "pid 202") {
+		t.Fatalf("stopByName = %v, want an error naming the restarted pid 202", err)
+	}
+	if errors.Is(err, ErrNotRunning) {
+		t.Errorf("error %v wraps ErrNotRunning", err)
 	}
 	if got, want := f.sent(), []sent{{101, syscall.SIGTERM}}; !slices.Equal(got, want) {
 		t.Errorf("signals sent = %v, want %v", got, want)
@@ -664,12 +719,24 @@ func TestKernelProcsNoSuchProcess(t *testing.T) {
 	}
 }
 
+// make test runs unprivileged, where both refuse; make integration runs
+// this as root, where nothing runs the VM.
 func TestFindByNameNothingRunning(t *testing.T) {
-	_, err := FindByName("gobhyve-no-such-vm-" + strings.Repeat("x", 8))
-	if !errors.Is(err, ErrNotRunning) {
-		t.Fatalf("FindByName of a VM nobody runs = %v, want ErrNotRunning", err)
+	const name = "gobhyve-no-such-vm-xxxxxxxx"
+	_, findErr := FindByName(name)
+	stopErr := StopByName(context.Background(), name)
+
+	if os.Geteuid() != 0 {
+		if !errors.Is(findErr, os.ErrPermission) || !errors.Is(stopErr, os.ErrPermission) {
+			t.Fatalf("as uid %d: FindByName = %v, StopByName = %v; want os.ErrPermission from both",
+				os.Geteuid(), findErr, stopErr)
+		}
+		return
 	}
-	if err := StopByName(context.Background(), "gobhyve-no-such-vm-xxxxxxxx"); err != nil {
-		t.Fatalf("StopByName of a VM nobody runs = %v, want nil", err)
+	if !errors.Is(findErr, ErrNotRunning) {
+		t.Errorf("FindByName of a VM nobody runs = %v, want ErrNotRunning", findErr)
+	}
+	if stopErr != nil {
+		t.Errorf("StopByName of a VM nobody runs = %v, want nil", stopErr)
 	}
 }

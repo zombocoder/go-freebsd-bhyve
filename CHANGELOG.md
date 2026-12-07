@@ -18,27 +18,38 @@ are unaffected.
 
 - `FindByName(name)` returns the `Process` (pid, VM name, start time)
   running the VM called name. The process table is read from the kernel
-  through sysctl (`kern.proc.proc`, `kern.proc.pathname`,
-  `kern.proc.args`); nothing is run. A process counts only when it runs as
-  root (real and effective user), its executable is `DefaultBhyvePath`, its
-  command is bhyve, and either its argument vector is the title bhyve sets
-  once running, the single string `bhyve: <name>` (ps adds the
-  ` (bhyve)` it shows), or its last argument is exactly the name. So
-  `lab1` never matches the bhyve of `lab10`, and a program called bhyve
-  that another user runs is ignored rather than returned or counted. The
-  name is checked as `Config` checks it (`ErrInvalidConfig`). No match
-  wraps `ErrNotRunning`; more than one is an error rather than a guess.
+  through sysctl (`kern.proc.proc`, `kern.proc.args`,
+  `kern.proc.pathname`); nothing is run. A process counts only when it
+  runs as root (real and effective user), its command is bhyve, its
+  executable is `DefaultBhyvePath`, and either its arguments are the
+  title bhyve sets once running, the single string `bhyve: <name>` (the
+  ` (bhyve)` ps prints after it is not in the kernel's copy), or its last
+  argument is exactly the name. So `lab1` never matches the bhyve of
+  `lab10`, and a program called bhyve that another user runs is ignored
+  rather than returned or counted. A matching bhyve whose executable
+  cannot be read, as after the base system was upgraded under it, is an
+  error for that VM only. The name is checked as `Config` checks it
+  (`ErrInvalidConfig`). No match wraps `ErrNotRunning`; more than one is
+  an error rather than a guess.
 - `StopByName(ctx, name)` sends that process SIGTERM, as `Stop` does, and
   waits for it to exit; when ctx is done it sends SIGKILL, to the process
   group when bhyve leads one, as `Start` arranges. Before each signal the
   pid is looked up again and must have the same start time and still run
-  the VM, so a pid reused after bhyve exited is never signalled. A VM that
-  is not running is not an error. Like `Stop`, it leaves the VM in the
-  kernel for `DestroyByName`. Covered by unit tests against a stand-in
-  process table (including a pid reused between finding and signalling)
-  and by `TestFindAndStopByName`, which runs impostors called bhyve beside
-  a real VM, and `TestStopByNameFromAnotherProcess`, which stops a bhyve
-  whose starter has exited.
+  the VM, so a pid reused after bhyve exited is never signalled. Success
+  means no bhyve runs the VM any more: if one does, because the VM was
+  started again or its process changed under the pid, the error says so.
+  A VM that is not running is not an error. Like `Stop`, it leaves the VM
+  in the kernel for `DestroyByName`.
+- Both need root and return an error wrapping `os.ErrPermission`
+  otherwise: an unprivileged caller can signal no bhyve, and with
+  `security.bsd.see_other_uids=0` sees none, so "not running" would be a
+  guess. Both are for 64-bit FreeBSD, which is where bhyve runs.
+- Covered by unit tests against a stand-in process table, including a pid
+  reused between finding and signalling, a VM restarted under another
+  pid and an unreadable executable, and by `TestFindAndStopByName`, which
+  runs impostors called bhyve beside a real VM, and
+  `TestStopByNameFromAnotherProcess`, which stops a bhyve whose starter
+  has exited.
 
 ## [1.1.1] - 2026-11-22
 
@@ -197,7 +208,8 @@ against the installed bhyve, and each one shaped the API:
 - Without a boot ROM, bhyve creates the VM, reports "virtual machine cannot be
   booted" and exits 4 — leaving the VM behind.
 
-[Unreleased]: https://github.com/zombocoder/go-freebsd-bhyve/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/zombocoder/go-freebsd-bhyve/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/zombocoder/go-freebsd-bhyve/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/zombocoder/go-freebsd-bhyve/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/zombocoder/go-freebsd-bhyve/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/zombocoder/go-freebsd-bhyve/compare/v1.0.2...v1.0.3

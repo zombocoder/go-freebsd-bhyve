@@ -116,7 +116,7 @@ func parseKinfoProcs(buf []byte) ([]procEntry, error) {
 	for off := 0; off < len(buf); off += kinfoProcSize {
 		rec := buf[off:]
 		if len(rec) < kinfoProcSize {
-			return nil, fmt.Errorf("kinfo_proc: %d trailing bytes, want %d", len(rec), kinfoProcSize)
+			return nil, fmt.Errorf("kinfo_proc: %d trailing bytes, want %d: %w", len(rec), kinfoProcSize, ErrUnsupported)
 		}
 		rec = rec[:kinfoProcSize]
 		size := int32(binary.NativeEndian.Uint32(rec[kiStructsize:]))

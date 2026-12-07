@@ -128,11 +128,13 @@ vm, err := bhyve.New(cfg, bhyve.WithStderrFile("/var/log/bhyve/"+cfg.Name+".err"
 ```
 
 A process that did not start a VM can still reach it by name. `FindByName`
-returns the bhyve process running a VM, read from the kernel's process table
-(only the base system's bhyve running as root counts),
-and `StopByName` stops it the way `Stop` does, SIGTERM and then SIGKILL when the
-context runs out, checking before each signal that the pid still belongs to
-that same process. `DestroyByName` then removes the VM:
+returns the bhyve process running a VM, read from the kernel's process table;
+only the base system's bhyve running as root counts, so a bhyve run from
+another path through `Tool` is not found. `StopByName` stops it the way `Stop`
+does, SIGTERM and then SIGKILL when the context runs out, checking before each
+signal that the pid still belongs to that same process, and fails if a bhyve
+is still running the VM afterwards. Both need root. `DestroyByName` then
+removes the VM:
 
 ```go
 if err := bhyve.StopByName(ctx, "web01"); err != nil {
