@@ -23,6 +23,7 @@ import (
 // fakeProc is one process in a fakeTable.
 type fakeProc struct {
 	procEntry
+	path string
 	args []string
 }
 
@@ -54,12 +55,21 @@ func newFake(procs ...fakeProc) *fakeTable {
 	return f
 }
 
-// bhyveProc is a bhyve process as Start runs it, leading its own group.
+// bhyveProc is a bhyve process as Start runs it: root, the base
+// system's bhyve, leading its own group.
 func bhyveProc(pid int, args ...string) fakeProc {
 	return fakeProc{
 		procEntry: procEntry{pid: pid, pgid: pid, comm: "bhyve", started: t0.Add(time.Duration(pid) * time.Second)},
+		path:      DefaultBhyvePath,
 		args:      args,
 	}
+}
+
+// spoof is bhyveProc changed by fn: a process that looks like bhyve in
+// some ways and not in others.
+func spoof(p fakeProc, fn func(*fakeProc)) fakeProc {
+	fn(&p)
+	return p
 }
 
 func startArgs(name string) []string {
@@ -102,6 +112,16 @@ func (f *fakeTable) args(pid int) ([]string, error) {
 		return nil, errNoProcess
 	}
 	return p.args, nil
+}
+
+func (f *fakeTable) path(pid int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.procs[pid]
+	if !ok {
+		return "", errNoProcess
+	}
+	return p.path, nil
 }
 
 func (f *fakeTable) kill(pid int, sig syscall.Signal) error {
@@ -157,9 +177,49 @@ func TestFindByNameMatches(t *testing.T) {
 			find:  "lab1", want: 100,
 		},
 		{
-			name:  "title as ps shows it",
+			// ps adds " (bhyve)"; the kernel never reports it.
+			name:  "title as ps shows it is not the kernel's",
 			procs: []fakeProc{bhyveProc(100, "bhyve: lab1 (bhyve)")},
-			find:  "lab1", want: 100,
+			find:  "lab1", want: 0,
+		},
+		{
+			name: "another user's program called bhyve",
+			procs: []fakeProc{spoof(bhyveProc(100, "bhyve: lab1"), func(p *fakeProc) {
+				p.uid, p.ruid, p.path = 1001, 1001, "/home/u/bhyve"
+			})},
+			find: "lab1", want: 0,
+		},
+		{
+			name: "another user's copy of bhyve itself",
+			procs: []fakeProc{spoof(bhyveProc(100, startArgs("lab1")...), func(p *fakeProc) {
+				p.uid, p.ruid = 1001, 1001
+			})},
+			find: "lab1", want: 0,
+		},
+		{
+			name: "root, effective only",
+			procs: []fakeProc{spoof(bhyveProc(100, "bhyve: lab1"), func(p *fakeProc) {
+				p.ruid = 1001
+			})},
+			find: "lab1", want: 0,
+		},
+		{
+			name: "root, but another executable called bhyve",
+			procs: []fakeProc{spoof(bhyveProc(100, "bhyve: lab1"), func(p *fakeProc) {
+				p.path = "/tmp/bhyve"
+			})},
+			find: "lab1", want: 0,
+		},
+		{
+			// An impostor is ignored, not counted: it can neither
+			// hide the real bhyve nor make the name ambiguous.
+			name: "the real bhyve beside impostors",
+			procs: []fakeProc{
+				spoof(bhyveProc(100, "bhyve: lab1"), func(p *fakeProc) { p.uid, p.ruid, p.path = 1001, 1001, "/home/u/bhyve" }),
+				bhyveProc(101, startArgs("lab1")...),
+				spoof(bhyveProc(102, "bhyve: lab1"), func(p *fakeProc) { p.path = "/usr/local/bin/bhyve" }),
+			},
+			find: "lab1", want: 101,
 		},
 		{
 			name:  "a longer name is another VM",
@@ -184,16 +244,16 @@ func TestFindByNameMatches(t *testing.T) {
 		{
 			name: "another command whose arguments end in the name",
 			procs: []fakeProc{
-				{procEntry: procEntry{pid: 100, pgid: 100, comm: "vi", started: t0}, args: []string{"vi", "lab1"}},
-				{procEntry: procEntry{pid: 101, pgid: 101, comm: "sh", started: t0}, args: []string{"sh", "-c", "bhyve: lab1"}},
-				{procEntry: procEntry{pid: 102, pgid: 102, comm: "bhyvectl", started: t0}, args: []string{"bhyvectl", "--destroy", "--vm=lab1", "lab1"}},
+				{procEntry: procEntry{pid: 100, pgid: 100, comm: "vi", started: t0}, path: DefaultBhyvePath, args: []string{"vi", "lab1"}},
+				{procEntry: procEntry{pid: 101, pgid: 101, comm: "sh", started: t0}, path: DefaultBhyvePath, args: []string{"sh", "-c", "bhyve: lab1"}},
+				{procEntry: procEntry{pid: 102, pgid: 102, comm: "bhyvectl", started: t0}, path: DefaultBhyvePath, args: []string{"bhyvectl", "--destroy", "--vm=lab1", "lab1"}},
 			},
 			find: "lab1", want: 0,
 		},
 		{
 			name: "another command with the title as its only argument",
 			procs: []fakeProc{
-				{procEntry: procEntry{pid: 100, pgid: 100, comm: "sleep", started: t0}, args: []string{"bhyve: lab1"}},
+				{procEntry: procEntry{pid: 100, pgid: 100, comm: "sleep", started: t0}, path: DefaultBhyvePath, args: []string{"bhyve: lab1"}},
 			},
 			find: "lab1", want: 0,
 		},
@@ -248,9 +308,18 @@ func TestFindByNameRefusesTwoMatches(t *testing.T) {
 	}
 }
 
-func TestFindByNameRefusesAnEmptyName(t *testing.T) {
-	if _, err := findByName(newFake(bhyveProc(100, "bhyve", "-k", "x", "")), ""); err == nil || errors.Is(err, ErrNotRunning) {
-		t.Fatalf("findByName(\"\") = %v, want an error other than not running", err)
+func TestFindByNameRefusesAnInvalidName(t *testing.T) {
+	for _, name := range []string{"", "a/b", "..", "lab1\nlab2", "x\x00", strings.Repeat("x", 300)} {
+		f := newFake(bhyveProc(100, "bhyve", "-k", "x", name), bhyveProc(101, "bhyve: "+name))
+		if _, err := findByName(f, name); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("findByName(%q) = %v, want ErrInvalidConfig", name, err)
+		}
+		if err := stopByName(context.Background(), f, name, testPoll, testKillWait); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("stopByName(%q) = %v, want ErrInvalidConfig", name, err)
+		}
+		if s := f.sent(); len(s) != 0 {
+			t.Errorf("stopByName(%q) sent %v", name, s)
+		}
 	}
 }
 
@@ -266,6 +335,33 @@ func (a argsErrTable) args(pid int) ([]string, error) {
 		return nil, a.err
 	}
 	return a.fakeTable.args(pid)
+}
+
+// pathErrTable fails to read one process's executable.
+type pathErrTable struct {
+	*fakeTable
+	pid int
+	err error
+}
+
+func (a pathErrTable) path(pid int) (string, error) {
+	if pid == a.pid {
+		return "", a.err
+	}
+	return a.fakeTable.path(pid)
+}
+
+func TestFindByNameExecutableUnreadable(t *testing.T) {
+	f := newFake(bhyveProc(100, startArgs("lab2")...), bhyveProc(101, startArgs("lab1")...))
+
+	p, err := findByName(pathErrTable{f, 100, errNoProcess}, "lab1")
+	if err != nil || p.Pid != 101 {
+		t.Fatalf("findByName with pid 100 gone = %+v, %v; want pid 101", p, err)
+	}
+	_, err = findByName(pathErrTable{f, 100, syscall.ENOENT}, "lab1")
+	if err == nil || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("findByName with an unreadable executable = %v, want an error", err)
+	}
 }
 
 func TestFindByNameArgumentsUnreadable(t *testing.T) {
@@ -448,6 +544,23 @@ func TestStopByNameReportsAProcessThatSurvivesSIGKILL(t *testing.T) {
 	}
 }
 
+// A user who can run a program called bhyve, titled like a VM, gets no
+// signal sent to it.
+func TestStopByNameIgnoresAnImpostor(t *testing.T) {
+	f := newFake(spoof(bhyveProc(100, "bhyve: lab1"), func(p *fakeProc) {
+		p.uid, p.ruid, p.path = 1001, 1001, "/home/u/bhyve"
+	}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := stopByName(ctx, f, "lab1", testPoll, testKillWait); err != nil {
+		t.Fatalf("stopByName = %v, want nil: nothing of lab1's is running", err)
+	}
+	if s := f.sent(); len(s) != 0 {
+		t.Errorf("signals sent = %v, want none", s)
+	}
+}
+
 func TestStopByNameRefusesTwoMatches(t *testing.T) {
 	f := newFake(bhyveProc(100, startArgs("lab1")...), bhyveProc(101, "bhyve: lab1"))
 
@@ -509,6 +622,16 @@ func TestKernelProcsSeesThisProcess(t *testing.T) {
 	if pgid, _ := syscall.Getpgid(pid); e.pgid != pgid {
 		t.Errorf("pgid = %d, want %d", e.pgid, pgid)
 	}
+	if e.uid != os.Geteuid() || e.ruid != os.Getuid() {
+		t.Errorf("uid, ruid = %d, %d, want %d, %d", e.uid, e.ruid, os.Geteuid(), os.Getuid())
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path, err := k.path(pid); err != nil || path != exe {
+		t.Errorf("path = %q, %v; want %q", path, err, exe)
+	}
 	if want := os.Args[0][strings.LastIndex(os.Args[0], "/")+1:]; !strings.HasPrefix(want, e.comm) || e.comm == "" {
 		t.Errorf("comm = %q, want a prefix of %q", e.comm, want)
 	}
@@ -535,6 +658,9 @@ func TestKernelProcsNoSuchProcess(t *testing.T) {
 	}
 	if _, err := k.args(pid); !errors.Is(err, errNoProcess) {
 		t.Errorf("args(%d) = %v, want errNoProcess", pid, err)
+	}
+	if _, err := k.path(pid); !errors.Is(err, errNoProcess) {
+		t.Errorf("path(%d) = %v, want errNoProcess", pid, err)
 	}
 }
 

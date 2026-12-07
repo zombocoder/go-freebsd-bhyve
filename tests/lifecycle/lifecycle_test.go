@@ -24,6 +24,11 @@ func TestMain(m *testing.M) {
 	if os.Getenv(starterEnv) != "" {
 		os.Exit(runStarter())
 	}
+	// A copy of the test binary called bhyve, playing an impostor.
+	if os.Getenv(impostorEnv) != "" {
+		time.Sleep(harness.Timeout)
+		os.Exit(0)
+	}
 	os.Exit(harness.Run(m))
 }
 

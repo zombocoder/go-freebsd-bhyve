@@ -18,12 +18,16 @@ are unaffected.
 
 - `FindByName(name)` returns the `Process` (pid, VM name, start time)
   running the VM called name. The process table is read from the kernel
-  through sysctl (`kern.proc.proc`, `kern.proc.args`); nothing is run. A
-  process counts when its command is bhyve and either its title is the one
-  bhyve sets once running (`bhyve: <name>`, which ps shows as
-  `bhyve: <name> (bhyve)`) or the last element of its arguments is exactly
-  the name, so `lab1` never matches the bhyve of `lab10`. No match wraps
-  `ErrNotRunning`; more than one is an error rather than a guess.
+  through sysctl (`kern.proc.proc`, `kern.proc.pathname`,
+  `kern.proc.args`); nothing is run. A process counts only when it runs as
+  root (real and effective user), its executable is `DefaultBhyvePath`, its
+  command is bhyve, and either its argument vector is the title bhyve sets
+  once running, the single string `bhyve: <name>` (ps adds the
+  ` (bhyve)` it shows), or its last argument is exactly the name. So
+  `lab1` never matches the bhyve of `lab10`, and a program called bhyve
+  that another user runs is ignored rather than returned or counted. The
+  name is checked as `Config` checks it (`ErrInvalidConfig`). No match
+  wraps `ErrNotRunning`; more than one is an error rather than a guess.
 - `StopByName(ctx, name)` sends that process SIGTERM, as `Stop` does, and
   waits for it to exit; when ctx is done it sends SIGKILL, to the process
   group when bhyve leads one, as `Start` arranges. Before each signal the
@@ -32,8 +36,9 @@ are unaffected.
   is not running is not an error. Like `Stop`, it leaves the VM in the
   kernel for `DestroyByName`. Covered by unit tests against a stand-in
   process table (including a pid reused between finding and signalling)
-  and by `TestFindAndStopByName` and `TestStopByNameFromAnotherProcess`,
-  the second stopping a bhyve whose starter has exited.
+  and by `TestFindAndStopByName`, which runs impostors called bhyve beside
+  a real VM, and `TestStopByNameFromAnotherProcess`, which stops a bhyve
+  whose starter has exited.
 
 ## [1.1.1] - 2026-11-22
 

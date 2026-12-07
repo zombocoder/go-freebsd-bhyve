@@ -24,6 +24,7 @@ const (
 	kernProcPid   = 1  // KERN_PROC_PID
 	kernProcArgs  = 7  // KERN_PROC_ARGS
 	kernProcProcs = 8  // KERN_PROC_PROC: every process, no threads
+	kernProcPath  = 12 // KERN_PROC_PATHNAME
 )
 
 // struct kinfo_proc from <sys/user.h>, as far as it is read here.
@@ -38,6 +39,8 @@ const (
 	kiStructsize   = 0    // int
 	kiPid          = 72   // pid_t
 	kiPgid         = 80   // pid_t
+	kiUID          = 168  // uid_t, effective
+	kiRUID         = 172  // uid_t, real
 	kiStart        = 336  // struct timeval: int64 seconds, int64 microseconds
 	kiStat         = 388  // char
 	kiComm         = 447  // char[COMMLEN + 1]
@@ -83,6 +86,17 @@ func (kernelProcs) args(pid int) ([]string, error) {
 	return parseArgs(buf), nil
 }
 
+func (kernelProcs) path(pid int) (string, error) {
+	buf, err := sysctlBytes([]int32{ctlKern, kernProc, kernProcPath, int32(pid)})
+	if errors.Is(err, syscall.ESRCH) {
+		return "", errNoProcess
+	}
+	if err != nil {
+		return "", fmt.Errorf("sysctl kern.proc.pathname.%d: %w", pid, err)
+	}
+	return string(bytes.TrimRight(buf, "\x00")), nil
+}
+
 func (kernelProcs) kill(pid int, sig syscall.Signal) error {
 	return syscall.Kill(pid, sig)
 }
@@ -119,6 +133,8 @@ func parseKinfoProcs(buf []byte) ([]procEntry, error) {
 		procs = append(procs, procEntry{
 			pid:     int(int32(binary.NativeEndian.Uint32(rec[kiPid:]))),
 			pgid:    int(int32(binary.NativeEndian.Uint32(rec[kiPgid:]))),
+			uid:     int(binary.NativeEndian.Uint32(rec[kiUID:])),
+			ruid:    int(binary.NativeEndian.Uint32(rec[kiRUID:])),
 			comm:    string(comm),
 			started: time.Unix(sec, usec*1000),
 			zombie:  rec[kiStat] == stateZombie,

@@ -41,19 +41,32 @@ const killWait = 10 * time.Second
 // command-line tool, or a supervisor after a restart, which has a name
 // but no VM. The process table is read from the kernel; nothing is run.
 //
-// A process is the VM's when its command is bhyve and either its title
-// is the one bhyve gives itself once running,
+// A process is the VM's when all of these hold:
 //
-//	bhyve: <name>
+//   - it runs as root, real and effective user both, since bhyve needs
+//     root to create a VM; a process any user could start is ignored;
+//   - its executable is DefaultBhyvePath, as the kernel reports it;
+//   - its command is bhyve;
+//   - either its argument vector is the title bhyve gives itself once
+//     running, the single string "bhyve: <name>" (ps(1) adds the
+//     " (bhyve)" it shows after it), or the last element of its argument
+//     vector is exactly name, as in the "bhyve -k <file> <name>" that
+//     Start runs before bhyve retitles itself.
 //
-// which ps(1) shows as "bhyve: <name> (bhyve)", or the last element of
-// its argument vector is exactly name, as in the "bhyve -k <file> <name>"
-// that Start runs. A VM of another name that merely starts with this one
-// does not match, and neither does a process of another command whose
+// So a VM of another name that merely starts with this one does not
+// match, nor does a process of another command or another user whose
 // arguments end in the name. A zombie does not count: it runs nothing.
+// A bhyve run from another path, through a Tool, is not found.
 //
-// When no process runs the VM, the error wraps ErrNotRunning. When more
-// than one does, FindByName returns an error rather than pick one.
+// The caller has to be able to see root's processes. Under
+// security.bsd.see_other_uids=0 an unprivileged caller sees none, and
+// FindByName reports every VM as not running; StopByName, which could
+// not signal root's process anyway, should be run as root.
+//
+// name must be a valid VM name, as for Config; otherwise the error wraps
+// ErrInvalidConfig. When no process runs the VM, the error wraps
+// ErrNotRunning. When more than one does, FindByName returns an error
+// rather than pick one.
 func FindByName(name string) (Process, error) {
 	return findByName(kernelProcs{}, name)
 }
@@ -86,6 +99,8 @@ func StopByName(ctx context.Context, name string) error {
 type procEntry struct {
 	pid     int
 	pgid    int
+	uid     int // effective
+	ruid    int // real
 	comm    string
 	started time.Time
 	zombie  bool
@@ -100,6 +115,8 @@ type procTable interface {
 	lookup(pid int) (procEntry, error)
 	// args returns a process's argument vector, or errNoProcess.
 	args(pid int) ([]string, error)
+	// path returns a process's executable, or errNoProcess.
+	path(pid int) (string, error)
 	// kill sends sig to pid, or to the process group -pid.
 	kill(pid int, sig syscall.Signal) error
 }
@@ -113,21 +130,28 @@ const bhyveComm = "bhyve"
 // argsRunVM reports whether args, a bhyve process's argument vector, is
 // that of the VM called name. See FindByName.
 func argsRunVM(args []string, name string) bool {
-	if len(args) == 1 {
-		// setproctitle("%s", name) in bhyve: the kernel reports
-		// the title as one string, which ps decorates with the
-		// command name.
-		title := bhyveComm + ": " + name
-		if args[0] == title || args[0] == title+" ("+bhyveComm+")" {
-			return true
-		}
+	// setproctitle("%s", name) in bhyve: the kernel reports the title
+	// as one string. The " (bhyve)" ps shows after it is ps's own
+	// decoration, never in the kernel's copy, so it is not accepted.
+	if len(args) == 1 && args[0] == bhyveComm+": "+name {
+		return true
 	}
 	return len(args) >= 2 && args[len(args)-1] == name
 }
 
 // runsVM reports whether process e is the bhyve of VM name.
 func runsVM(t procTable, e procEntry, name string) (bool, error) {
-	if e.zombie || e.comm != bhyveComm {
+	if e.zombie || e.comm != bhyveComm || e.uid != 0 || e.ruid != 0 {
+		return false, nil
+	}
+	path, err := t.path(e.pid)
+	if errors.Is(err, errNoProcess) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading the executable of pid %d: %w", e.pid, err)
+	}
+	if path != DefaultBhyvePath {
 		return false, nil
 	}
 	args, err := t.args(e.pid)
@@ -143,8 +167,8 @@ func runsVM(t procTable, e procEntry, name string) (bool, error) {
 func findByName(t procTable, name string) (Process, error) {
 	const op = "find"
 
-	if name == "" {
-		return Process{}, newError(op, name, errors.New("empty VM name"))
+	if err := validateName(name); err != nil {
+		return Process{}, newError(op, name, err)
 	}
 
 	procs, err := t.list()

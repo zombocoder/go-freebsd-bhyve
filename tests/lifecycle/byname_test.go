@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -40,6 +41,15 @@ func TestFindAndStopByName(t *testing.T) {
 		t.Errorf("Started = %v, %v ago; the VM was started just now", p.Started, age)
 	}
 
+	// Programs called bhyve that claim the VM's name without being
+	// the base system's bhyve running as root are ignored: FindByName
+	// neither returns one nor finds the name ambiguous, and
+	// StopByName leaves them alone.
+	impostors := startImpostors(t, name)
+	if p, err := bhyve.FindByName(name); err != nil || p.Pid != pid {
+		t.Fatalf("FindByName with impostors running = %+v, %v; want pid %d", p, err, pid)
+	}
+
 	// A name this one starts with, or one that starts with it, is
 	// another VM.
 	for _, other := range []string{name + "0", name[:len(name)-1]} {
@@ -66,6 +76,12 @@ func TestFindAndStopByName(t *testing.T) {
 	}
 	if alive(pid) {
 		t.Errorf("bhyve (pid %d) still exists after StopByName and Wait", pid)
+	}
+
+	for _, imp := range impostors {
+		if !alive(imp) {
+			t.Errorf("impostor (pid %d) was signalled by StopByName", imp)
+		}
 	}
 
 	// Stopping is not destroying: the VM stays in the kernel.
@@ -142,4 +158,57 @@ func TestStopByNameFromAnotherProcess(t *testing.T) {
 		t.Errorf("DestroyByName: %v", err)
 	}
 	pid = 0
+}
+
+// impostorEnv turns the test binary into a process that only sleeps.
+const impostorEnv = "GOBHYVE_TEST_IMPOSTOR"
+
+// nobody is the unprivileged user an impostor runs as.
+const nobody = 65534
+
+// startImpostors runs copies of the test binary named bhyve, whose
+// command is therefore bhyve and whose last argument is name: one as an
+// unprivileged user, one as root from outside the base system. Neither
+// is a bhyve running the VM. They are killed when the test ends.
+func startImpostors(t *testing.T, name string) []int {
+	t.Helper()
+
+	// Not t.TempDir: the unprivileged impostor has to reach its
+	// binary, and the test's temporary directories are root's alone.
+	dir, err := os.MkdirTemp("", "gobhyve-impostor-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := dir + "/bhyve"
+	if err := os.WriteFile(fake, self, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var pids []int
+	for _, cred := range []*syscall.Credential{{Uid: nobody, Gid: nobody}, nil} {
+		cmd := exec.Command(fake, "-test.run=^$", name)
+		cmd.Args[0] = "bhyve"
+		cmd.Env = append(os.Environ(), impostorEnv+"=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("starting an impostor: %v", err)
+		}
+		t.Cleanup(func() {
+			cmd.Process.Kill()
+			cmd.Wait()
+		})
+		pids = append(pids, cmd.Process.Pid)
+	}
+
+	// Let both exec before anyone looks at their command.
+	time.Sleep(200 * time.Millisecond)
+	return pids
 }
